@@ -23,3 +23,10 @@
     public static int v(...);
     public static int d(...);
 }
+
+# Razorpay Checkout: the SDK uses a WebView JavaScript bridge and reflective payment callbacks.
+-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }
+-keepattributes JavascriptInterface
+-keep class com.razorpay.** { *; }
+-dontwarn com.razorpay.**
+-keepclasseswithmembers class * { public void onPayment*(...); }

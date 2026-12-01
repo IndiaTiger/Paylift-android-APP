@@ -21,12 +21,15 @@ local.properties
 !.env.example
 backend/.env
 !backend/.env.example
+!backend/.env.sandbox.example
 *.jks
 *.keystore
 *.p12
 *.pem
 keystore.properties
 google-services.json
+*service-account*.json
+*firebase-adminsdk*.json
 
 # Test backend runtime data
 backend/data/

@@ -4,6 +4,7 @@ import com.example.api.ApiClient
 import com.example.config.AppConfig
 import com.example.dev.TestGatewayCheckout
 import com.example.services.PaymentCheckout
+import com.example.services.payment.RazorpayCheckout
 import okhttp3.Interceptor
 import okhttp3.logging.HttpLoggingInterceptor
 
@@ -22,7 +23,8 @@ object VariantModule {
         }
     )
 
-    fun paymentCheckout(client: ApiClient, config: AppConfig): PaymentCheckout = TestGatewayCheckout(client)
+    fun paymentCheckout(context: android.content.Context, client: ApiClient, config: AppConfig): PaymentCheckout =
+        RazorpayCheckout.createIfSelected(context, config) ?: TestGatewayCheckout(client)
 
     /** Debug talks to a real (test) backend; no in-process container. */
     @Suppress("UNUSED_PARAMETER")

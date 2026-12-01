@@ -95,6 +95,8 @@ class ViewModelFlowTest {
     private lateinit var payments: FakePaymentService
     private lateinit var rides: FakeRideService
     private lateinit var rideUpdates: MutableSharedFlow<Outcome<Ride>>
+    private var deviceLocation: Outcome<Pair<Double, Double>> = Outcome.Success(30.3255 to 78.0436)
+    private var sosLocation: Pair<Double?, Double?>? = null
     private var sosResult: Outcome<SosResult> = Outcome.Success(SosResult.Unavailable("Emergency dispatch integration is not configured."))
 
     private val place1 = LocationPoint("Clock Tower", "", 30.3255, 78.0436)
@@ -139,7 +141,7 @@ class ViewModelFlowTest {
                 override suspend fun route(origin: LocationPoint, destination: LocationPoint) = Outcome.Success(Route(5200, 16, emptyList(), "test"))
             },
             locationService = object : LocationService {
-                override suspend fun currentLocation() = Outcome.Success(30.3255 to 78.0436)
+                override suspend fun currentLocation() = deviceLocation
                 override fun hasPermission() = true
             },
             pilotService = object : PilotService {
@@ -157,7 +159,10 @@ class ViewModelFlowTest {
                 override fun rideUpdates(rideId: String): Flow<Outcome<Ride>> = rideUpdates
             },
             safetyService = object : SafetyService {
-                override suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?) = sosResult
+                override suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?): Outcome<SosResult> {
+                    sosLocation = lat to lng
+                    return sosResult
+                }
             },
         )
     }
@@ -258,6 +263,18 @@ class ViewModelFlowTest {
         waitFor("failed") { vm.requestOp.value is OpState.Failed }
         assertEquals(AppNavTab.WALLET, vm.currentTab.value)
         assertTrue(rides.requestsByKey.isEmpty())
+    }
+
+    @Test
+    fun `SOS sends the device's position and never the pickup point`() {
+        val vm = vm()
+        vm.setPickup(place2)
+        deviceLocation = Outcome.Success(30.1 to 78.9)
+        vm.triggerSos()
+        waitFor("gps alert") { sosLocation == (30.1 to 78.9) && vm.sosState.value is SosUiState.Unavailable }
+        deviceLocation = Outcome.Failure(AppError.Offline)
+        vm.triggerSos()
+        waitFor("alert without a location") { sosLocation == (null to null) }
     }
 
     @Test

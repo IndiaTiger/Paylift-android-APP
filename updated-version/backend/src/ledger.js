@@ -157,7 +157,12 @@ function debitTopupRefund(db, userId, paymentId, refundId, amount) {
   });
 }
 
-function listEntries(db, userId, { limit = 50, before } = {}) {
+function listEntries(db, userId, { limit = 50, before, beforeId } = {}) {
+  // (created_at, id) cursor: entries written in the same millisecond are not skipped.
+  if (before && beforeId) {
+    return db.prepare(`SELECT * FROM ledger_entries WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+                       ORDER BY created_at DESC, id DESC LIMIT ?`).all(userId, before, before, beforeId, limit).map(toDto);
+  }
   const rows = before
     ? db.prepare('SELECT * FROM ledger_entries WHERE user_id = ? AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT ?').all(userId, before, limit)
     : db.prepare('SELECT * FROM ledger_entries WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?').all(userId, limit);
@@ -193,4 +198,21 @@ function reconcile(db, userId) {
   return { ok: w.balancePaise === balance && w.heldPaise === held, ledger: { balance, held }, wallet: w };
 }
 
-module.exports = { ensureWallet, getWallet, creditTopup, holdForRide, releaseHold, captureHold, refundRide, debitTopupRefund, listEntries, toDto, reconcile, findByReference };
+/**
+ * Read-only money audit for operators: each wallet must equal the sum of its ledger, and held
+ * funds must equal the fares of that user's active rides. It reports problems, never fixes them.
+ */
+function audit(db) {
+  const problems = [];
+  const users = db.prepare('SELECT user_id FROM wallets').all();
+  for (const { user_id: userId } of users) {
+    const r = reconcile(db, userId);
+    if (!r.ok) problems.push({ userId, problem: 'WALLET_LEDGER_MISMATCH' });
+    const expected = db.prepare(`SELECT COALESCE(SUM(fare_total_paise), 0) s FROM rides WHERE rider_id = ?
+                                 AND status NOT IN ('COMPLETED','CANCELLED','FAILED','NO_PILOT_FOUND')`).get(userId).s;
+    if (r.wallet.heldPaise !== expected) problems.push({ userId, problem: 'HELD_FUNDS_MISMATCH' });
+  }
+  return { ok: problems.length === 0, walletsChecked: users.length, problems };
+}
+
+module.exports = { audit, ensureWallet, getWallet, creditTopup, holdForRide, releaseHold, captureHold, refundRide, debitTopupRefund, listEntries, toDto, reconcile, findByReference };

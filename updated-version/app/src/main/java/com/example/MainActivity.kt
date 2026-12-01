@@ -1,6 +1,11 @@
 package com.example
 
 import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.content.ContextCompat
+import com.example.map.LocalMapRenderer
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -75,7 +80,9 @@ class MainActivity : ComponentActivity() {
             val isDark = userDarkModePref ?: systemDark
 
             PayLiftTheme(darkTheme = isDark) {
-                PayLiftApp(viewModel = viewModel, isDarkMode = isDark)
+                CompositionLocalProvider(LocalMapRenderer provides viewModel.mapRenderer) {
+                    PayLiftApp(viewModel = viewModel, isDarkMode = isDark)
+                }
             }
         }
     }
@@ -114,6 +121,17 @@ fun PayLiftApp(
             demoNotice = if (viewModel.isDemoMode) "Demo Mode: simulated services, no real money or SMS." else null,
         )
         return
+    }
+
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // Optional: ride updates still arrive by polling while the app is open.
+    }
+    LaunchedEffect(Unit) {
+        if (viewModel.pushConfigured && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()

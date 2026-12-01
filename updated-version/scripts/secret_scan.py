@@ -16,6 +16,8 @@ import zipfile
 PATTERNS = {
     "private key block": re.compile(rb"-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"),
     "Razorpay live key": re.compile(rb"rzp_live_[A-Za-z0-9]{10,}"),
+    "Razorpay test key": re.compile(rb"rzp_test_[A-Za-z0-9]{10,}"),
+    "Twilio SID": re.compile(rb"\b(?:AC|VA|SK)[0-9a-f]{32}\b"),
     "Stripe secret key": re.compile(rb"sk_live_[A-Za-z0-9]{10,}"),
     "AWS access key": re.compile(rb"AKIA[0-9A-Z]{16}"),
     "Google API key": re.compile(rb"AIza[0-9A-Za-z_\-]{35}"),
@@ -26,6 +28,7 @@ PATTERNS = {
         rb"(?i)(secret|password|passwd|api[_-]?key|private[_-]?key|webhook[_-]?secret|jwt[_-]?secret)"
         rb"\s*[:=]\s*[\"']([A-Za-z0-9+/_\-]{24,})[\"']"
     ),
+    "service account key": re.compile(rb"\"private_key\"\s*:\s*\"-----BEGIN"),
     "keystore file": None,  # handled by extension check
 }
 KEYSTORE_EXT = (".jks", ".keystore", ".p12", ".pem", ".pfx")
@@ -63,7 +66,7 @@ def scan_tree(root, findings):
             if f.endswith(KEYSTORE_EXT):
                 findings.append(f"{p}: keystore/certificate file committed")
                 continue
-            if f == ".env" or (f.startswith(".env.") and f not in (".env.example", ".env.test")):
+            if f == ".env" or (f.startswith(".env.") and f not in (".env.example", ".env.test", ".env.sandbox.example")):
                 findings.append(f"{p}: local env file present in tree (must be git-ignored, never committed)")
             if f.endswith(TEXT_EXT) or f.startswith(".env"):
                 if p.endswith(os.path.join("scripts", "secret_scan.py")):

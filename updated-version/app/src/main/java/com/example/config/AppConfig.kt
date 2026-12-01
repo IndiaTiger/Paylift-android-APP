@@ -1,6 +1,7 @@
 package com.example.config
 
 import com.example.BuildConfig
+import com.example.push.FirebaseSettings
 
 /**
  * Client configuration, compiled from the whitelisted keys in `.env` / environment
@@ -21,6 +22,9 @@ data class AppConfig(
     val devToolsEnabled: Boolean,
     /** True only in the `demo` build type (in-process DemoEngine, demo credentials). */
     val demoMode: Boolean = false,
+    val mapProvider: String = "",
+    val mapStyleUrl: String = "",
+    val firebase: FirebaseSettings = FirebaseSettings("", "", "", ""),
 ) {
     val isBackendConfigured: Boolean get() = backendBaseUrl.isNotBlank()
 
@@ -41,6 +45,11 @@ data class AppConfig(
                 authProvider = BuildConfig.AUTH_PROVIDER,
                 devToolsEnabled = BuildConfig.DEV_TOOLS_ENABLED,
                 demoMode = BuildConfig.DEMO_MODE,
+                mapProvider = BuildConfig.MAP_PROVIDER,
+                mapStyleUrl = BuildConfig.MAP_STYLE_URL,
+                firebase = FirebaseSettings(
+                    BuildConfig.FIREBASE_APP_ID, BuildConfig.FIREBASE_API_KEY, BuildConfig.FIREBASE_PROJECT_ID, BuildConfig.FIREBASE_SENDER_ID,
+                ),
             )
         }
     }

@@ -58,6 +58,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.LocationPoint
 import com.example.domain.VehicleTypeGroup
+import com.example.map.GeoPoint
+import com.example.map.LocalMapRenderer
+import com.example.map.MapScene
+import com.example.map.MarkerKind
 import com.example.ui.theme.DeepRoyalBlue
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.PureWhite
@@ -79,8 +83,23 @@ fun InteractiveMapCanvas(
     activeRideActive: Boolean = false,
     modifier: Modifier = Modifier,
     /** Manual location selection: long-press returns the (lat, lng) under the finger. */
-    onLongPressLatLng: ((Double, Double) -> Unit)? = null
+    onLongPressLatLng: ((Double, Double) -> Unit)? = null,
+    /** Last position the pilot reported. Drawn only on real maps. */
+    pilotLocation: Pair<Double, Double>? = null,
 ) {
+    LocalMapRenderer.current?.let { renderer ->
+        val scene = MapScene(
+            markers = buildMap {
+                if (pickup.isSelected) put(MarkerKind.PICKUP, GeoPoint(pickup.latitude, pickup.longitude))
+                if (dropoff.isSelected) put(MarkerKind.DROPOFF, GeoPoint(dropoff.latitude, dropoff.longitude))
+                pilotLocation?.let { put(MarkerKind.PILOT, GeoPoint(it.first, it.second)) }
+            },
+            route = routeWaypoints.map { GeoPoint(it.first, it.second) },
+        )
+        renderer.Map(scene, onLongPressLatLng?.let { pick -> { p: GeoPoint -> pick(p.lat, p.lng) } }, modifier.fillMaxSize())
+        return
+    }
+    // No map is configured (offline demo, tests, unconfigured release): show the schematic.
     var scale by remember { mutableFloatStateOf(1.0f) }
     var panOffsetX by remember { mutableFloatStateOf(0f) }
     var panOffsetY by remember { mutableFloatStateOf(0f) }

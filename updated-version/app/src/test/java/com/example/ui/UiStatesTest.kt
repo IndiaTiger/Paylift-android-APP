@@ -101,6 +101,19 @@ class UiStatesTest {
     }
 
     @Test
+    fun `SOS modal says 112 was not contacted even after the text is delivered`() {
+        compose.setContent {
+            PayLiftTheme(darkTheme = false) {
+                SafetyCenterModal(userProfile = UserProfile(), currentLocation = LocationPoint("X", "", 30.0, 78.0), onToggleAutoDial = {}, onDismiss = {},
+                    sosState = SosUiState.Recorded(com.example.services.SosContactStatus.DELIVERED, "3210"))
+            }
+        }
+        compose.onNodeWithTag("sos_recorded").assertIsDisplayed()
+        assertEquals(1, compose.onAllNodesWithText("Emergency services have NOT been contacted. If you are in danger, call 112 now.").fetchSemanticsNodes().size)
+        assertEquals(1, compose.onAllNodesWithText("CALL 112 NOW").fetchSemanticsNodes().size)
+    }
+
+    @Test
     fun `SOS modal is truthful when no integration exists`() {
         compose.setContent {
             PayLiftTheme(darkTheme = false) {

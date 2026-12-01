@@ -15,6 +15,7 @@ import com.example.api.dto.RequestOtpBody
 import com.example.api.dto.RequestRideBody
 import com.example.api.dto.RouteBody
 import com.example.api.dto.SosBody
+import com.example.api.dto.SosDto
 import com.example.api.dto.UserPatchBody
 import com.example.api.dto.VerifyOtpBody
 import com.example.api.dto.VerifyPaymentBody
@@ -45,6 +46,7 @@ import com.example.services.RideService
 import com.example.services.Route
 import com.example.services.SafetyService
 import com.example.services.SavedAddress
+import com.example.services.SosContactStatus
 import com.example.services.SosResult
 import com.example.services.UserAccount
 import com.example.services.UserService
@@ -53,6 +55,8 @@ import com.example.services.WalletService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 class RemoteAuthService(private val client: ApiClient, private val tokens: TokenStore) : AuthService {
     override val isSignedIn: Boolean get() = tokens.read() != null
@@ -174,12 +178,24 @@ class PollingNotificationService(private val rides: RideService, private val int
 }
 
 class RemoteSafetyService(private val client: ApiClient) : SafetyService {
-    override suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?): Outcome<SosResult> =
-        when (val r = client.call { sos(SosBody(lat, lng, rideId)) }) {
-            is Outcome.Success -> Outcome.Success(SosResult.Dispatched)
-            is Outcome.Failure -> when (val e = r.error) {
-                is AppError.NotConfigured -> Outcome.Success(SosResult.Unavailable(e.message))
-                else -> r
-            }
+    // Kept while the outcome is unknown, so pressing SOS again cannot text the contact twice.
+    private val pendingKey = AtomicReference<String?>(null)
+
+    override suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?): Outcome<SosResult> {
+        pendingKey.compareAndSet(null, "sos-" + UUID.randomUUID())
+        val key = pendingKey.get() ?: ("sos-" + UUID.randomUUID())
+        val r = client.call { sos(key, SosBody(lat, lng, rideId)) }
+        if (r is Outcome.Success || (r is Outcome.Failure && !r.error.isRetryable)) pendingKey.compareAndSet(key, null)
+        return r.toResult()
+    }
+
+    override suspend fun sosStatus(sosId: String): Outcome<SosResult> = client.call { sosStatus(sosId) }.toResult()
+
+    private fun Outcome<SosDto>.toResult(): Outcome<SosResult> = when (this) {
+        is Outcome.Success -> Outcome.Success(SosResult.Recorded(value.sosId, SosContactStatus.parse(value.contactStatus), value.contactPhoneEnding))
+        is Outcome.Failure -> when (val e = error) {
+            is AppError.NotConfigured -> Outcome.Success(SosResult.Unavailable(e.message))
+            else -> this
         }
+    }
 }

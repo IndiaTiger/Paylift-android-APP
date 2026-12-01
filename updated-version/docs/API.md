@@ -11,8 +11,9 @@ Implemented by `backend/` (reference/test backend) and consumed by `app/src/main
 ## Auth
 | Method | Path | Body | Response / notes |
 |---|---|---|---|
-| POST | `/auth/request-otp` | `{phone}` (E.164) | `{requestId, expiresInSec, devOtp?}` — `devOtp` only when `AUTH_PROVIDER=dev` (refused in production). 5 requests / 15 min / phone (`429`). |
+| POST | `/auth/request-otp` | `{phone}` (E.164) | `{requestId, expiresInSec, devOtp?}` — `delivery` is `simulated` or `sms`. `devOtp` only when `AUTH_PROVIDER=dev` (refused in production). With `twilio-verify`, Twilio sends and checks the code. 5 requests / 15 min / phone (`429`). |
 | POST | `/auth/verify-otp` | `{phone, requestId, otp}` | `{accessToken, refreshToken, expiresInSec, isNewUser, user}`. OTP single-use, 5 min TTL, 5 attempts then `429 OTP_LOCKED`. New users get a wallet at **0**. |
+| | | | `verify-otp` with `app: "driver"` returns `403 NOT_A_DRIVER` for other numbers and creates no account. |
 | POST | `/auth/refresh` | `{refreshToken}` | New token pair. `401 REFRESH_TOKEN_REUSED` on replay. |
 | POST | `/auth/logout` | `{refreshToken}` | Revokes the token. |
 | DELETE | `/users/me` | – | `409 ACTIVE_RIDE_EXISTS` / `409 WALLET_NOT_EMPTY` if applicable; otherwise anonymises the user, revokes sessions, deletes addresses. Ledger and rides are retained (accounting), detached from PII. |
@@ -28,7 +29,7 @@ Implemented by `backend/` (reference/test backend) and consumed by `app/src/main
 ## Wallet (read-only for clients)
 | GET | `/wallet` | `{balancePaise, heldPaise, availablePaise, currency}` — `available = balance − held` |
 |---|---|---|
-| GET | `/wallet/transactions?limit&before` | Immutable ledger entries: `TOPUP_CREDIT, RIDE_HOLD, HOLD_RELEASE, RIDE_CAPTURE, CANCELLATION_FEE, RIDE_REFUND, TOPUP_REFUND` with `balanceAfterPaise, heldAfterPaise, reference` |
+| GET | `/wallet/transactions?limit&before&beforeId` | Immutable ledger entries: `TOPUP_CREDIT, RIDE_HOLD, HOLD_RELEASE, RIDE_CAPTURE, CANCELLATION_FEE, RIDE_REFUND, TOPUP_REFUND` with `balanceAfterPaise, heldAfterPaise, reference` |
 
 There is **no client endpoint that changes a balance.** Credits come only from verified payments; debits only from ride holds/captures.
 
@@ -36,10 +37,10 @@ There is **no client endpoint that changes a balance.** Credits come only from v
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/payments/orders` + `Idempotency-Key` | `{amountPaise}` validated server-side (`MIN_TOPUP_PAISE..MAX_TOPUP_PAISE`, integer). Returns `{paymentId, provider, providerOrderId, amountPaise, status:"PENDING", publicKey}`. |
-| POST | `/payments/verify` | `{paymentId, outcome:"SUCCESS", providerPaymentId, signature}` → server verifies the provider signature, then credits the ledger (idempotent). `{outcome:"FAILED"|"CANCELLED"}` can only move `PENDING` to a terminal state — never credits. |
-| POST | `/payments/webhook` | Raw body signed by the provider (`X-PayLift-Signature` for the test gateway). Deduplicated by `event.id`; captured amount must equal the order amount (`AMOUNT_MISMATCH` fails the payment). Credits through the same idempotent path as verify. |
-| GET | `/payments/{paymentId}` | Owner only. |
-| POST | `/payments/{paymentId}/refund` | **Operator only.** `{refundId, amountPaise?}`; bounded by the un-refunded amount and by available funds; idempotent per `refundId`. |
+| POST | `/payments/verify` | `{paymentId, outcome:"SUCCESS", providerPaymentId, signature}` → server verifies the provider signature, then credits the ledger (idempotent). Razorpay payments must also be confirmed as captured; until then they stay `PENDING`. `{outcome:"FAILED"|"CANCELLED"}` never credits: it closes a test-gateway order, but a Razorpay order stays `PENDING` because it can still be paid. |
+| POST | `/payments/webhook` | Raw body signed by the provider (`X-PayLift-Signature` for the test gateway; `X-Razorpay-Signature` and `X-Razorpay-Event-Id` for Razorpay). Deduplicated by event id; captured amount must equal the order amount (`AMOUNT_MISMATCH` fails the payment). Credits through the same idempotent path as verify. |
+| GET | `/payments/{paymentId}` | Owner only. Checks a pending Razorpay order with Razorpay, and credits it if captured. |
+| POST | `/payments/{paymentId}/refund` | **Operator only.** `{refundId, amountPaise?}`; bounded by the un-refunded amount and by available funds; idempotent per `refundId`. Funds are reserved before the provider is called; after an error, retry with the **same** `refundId`. |
 | POST | `/payments/test/checkout` | **Test gateway only** (`PAYMENT_PROVIDER=test`, non-production). Simulates the hosted checkout and sends the signed webhook. |
 
 States: `PENDING → SUCCESS | FAILED | CANCELLED`, `SUCCESS → REFUNDED` (full refund). Uniqueness: `provider_order_id`, `provider_payment_id`, `(user, idempotency_key)`, ledger `reference = topup:<paymentId>`.
@@ -50,7 +51,7 @@ States: `PENDING → SUCCESS | FAILED | CANCELLED`, `SUCCESS → REFUNDED` (full
 | POST | `/locations/reverse-geocode` | `{lat,lng}` → place |
 | POST | `/routes` | `{origin:{lat,lng}, destination:{lat,lng}}` → `{distanceMeters, durationMinutes, polyline, source}`; `422 PICKUP_EQUALS_DROPOFF` under 200 m |
 
-`source` is `dev-static` / `dev-approximation` for the development adapter and `google` for the Google adapter.
+`source` is `dev-static` / `dev-approximation` for the development adapter, `openstreetmap` for OpenStreetMap, and `google` for the Google adapter.
 
 ## Rides
 | Method | Path | Actor | Transition |
@@ -61,6 +62,7 @@ States: `PENDING → SUCCESS | FAILED | CANCELLED`, `SUCCESS → REFUNDED` (full
 | POST | `/rides/{id}/cancel` | rider | → `CANCELLED`; releases the hold (fee `CANCELLATION_FEE_PAISE` only from `ARRIVED`/`OTP_VERIFIED`). Pilot cancel returns the ride to `SEARCHING`. |
 | POST | `/rides/{id}/assign` | operator | `SEARCHING → ASSIGNED` (pilot claimed atomically) |
 | POST | `/rides/{id}/accept` | pilot | `ASSIGNED → PILOT_ACCEPTED` |
+| POST | `/rides/{id}/reject` | pilot | `ASSIGNED → SEARCHING`; not offered to this pilot again. `409` once accepted. Ignored offers expire after `OFFER_TIMEOUT_SEC`. |
 | POST | `/rides/{id}/arriving` | pilot | `PILOT_ACCEPTED → PILOT_ARRIVING` |
 | POST | `/rides/{id}/arrived` | pilot | `→ ARRIVED` |
 | POST | `/rides/{id}/verify-otp` | pilot | `{otp}` `ARRIVED → OTP_VERIFIED`. State is checked first (`409`, not counted). Wrong code → `422 OTP_MISMATCH` (generic, no remaining-attempt count). After `START_OTP_MAX_ATTEMPTS` (default 5) failures → `429 OTP_LOCKED` for `START_OTP_LOCK_SEC` (default 300 s), even for the correct code; then the budget resets. The counter is stored on the ride row and updated in the same transaction as the check. |
@@ -77,11 +79,27 @@ Search timeout (`SEARCH_TIMEOUT_SEC`) → `NO_PILOT_FOUND` and the hold is relea
 | GET | `/pilots/nearby?lat&lng&vehicleId` | Available pilots (coarse location, distance, ETA). No identities. |
 |---|---|---|
 | POST | `/pilots/me/location` | `{lat,lng}` pilot only |
-| POST | `/pilots/me/availability` | `{status: AVAILABLE|OFFLINE}`; `409 PILOT_BUSY` during a ride |
+| POST | `/pilots/me/availability` | `{status: AVAILABLE|OFFLINE}`; `409 PILOT_BUSY` during a ride; `409 LOCATION_REQUIRED` without a recent location |
+| GET | `/pilots/me`, `/pilots/me/rides` | Pilot profile; finished rides and earnings. |
+| POST | `/pilots` | **Operator only.** Registers a driver. `409 PHONE_IN_USE` if the number already has an account. |
 
 ## Safety
-| POST | `/safety/sos` | `{lat?, lng?, rideId?}` → records the event and returns `503 SOS_NOT_CONFIGURED` until an emergency integration exists. The app then tells the user nothing was sent and offers to dial 112. |
+| POST | `/safety/sos` + optional `Idempotency-Key` | `{lat?, lng?, rideId?}` → records the event and tries to text the emergency contact: `201 {sosId, contactStatus, emergencyServicesContacted: false, …}`. With no provider: `503 SOS_NOT_CONFIGURED` (still recorded). [Statuses](API_INTEGRATION_GUIDE.md#sos) |
 |---|---|---|
 
+| GET | `/safety/sos/{id}` | Owner only. Latest status. |
+| GET | `/admin/sos` | **Operator only.** The latest 100 events. |
+| POST | `/admin/sos/{id}/acknowledge` | **Operator only.** Records that someone saw the event, not that help was sent. |
+
+## Push devices
+| POST | `/devices` | `{token}`; links the device to this user. `503 PUSH_PROVIDER_NOT_CONFIGURED` without FCM. |
+|---|---|---|
+| POST | `/devices/unregister` | `{token}`; removes it if it belongs to this user. |
+
+## Money audit
+`GET /admin/ledger-audit` (**operator only**, read-only) checks each wallet against its ledger, and held funds against active rides: `{ok, walletsChecked, problems}`.
+
 ## Config
-`GET /config` (public) — which providers are configured, `sosAvailable`, `maskedCallAvailable`, `testMode`.
+`GET /config` (public) — which providers are configured, `notificationProvider`, `otpDelivery`, `sosSimulated`, `pilotSimulator`, `sosAvailable`, `maskedCallAvailable`, `testMode`.
+
+All `/auth/*` routes are limited per client IP (`AUTH_IP_MAX` per `AUTH_IP_WINDOW_SEC`; `429 RATE_LIMITED`). Provider failures return `502 *_UPSTREAM_ERROR`. Sample payloads: [`API_INTEGRATION_GUIDE.md`](API_INTEGRATION_GUIDE.md).

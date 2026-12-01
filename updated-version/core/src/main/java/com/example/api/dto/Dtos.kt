@@ -10,7 +10,7 @@ import com.squareup.moshi.JsonClass
 // ---- Auth
 @JsonClass(generateAdapter = true) data class RequestOtpBody(val phone: String)
 @JsonClass(generateAdapter = true) data class RequestOtpResponse(val requestId: String, val expiresInSec: Int, val devOtp: String? = null)
-@JsonClass(generateAdapter = true) data class VerifyOtpBody(val phone: String, val requestId: String, val otp: String)
+@JsonClass(generateAdapter = true) data class VerifyOtpBody(val phone: String, val requestId: String, val otp: String, val app: String? = null)
 @JsonClass(generateAdapter = true) data class SessionResponse(
     val accessToken: String,
     val refreshToken: String,
@@ -162,6 +162,8 @@ import com.squareup.moshi.JsonClass
     val chargedPaise: Long,
     val startOtp: String?,
     val pilot: RidePilotDto?,
+    /** Only sent to the pilot. */
+    val riderName: String? = null,
     val progressFraction: Double,
     val cancelReason: String? = null,
     val rating: RatingDto? = null,
@@ -185,7 +187,22 @@ import com.squareup.moshi.JsonClass
 @JsonClass(generateAdapter = true) data class NearbyPilotsResponse(val pilots: List<NearbyPilotDto>)
 @JsonClass(generateAdapter = true) data class AvailabilityBody(val status: String)
 
+@JsonClass(generateAdapter = true) data class PilotProfileDto(
+    val pilotId: String, val name: String, val rating: Double, val totalTrips: Int, val vehicleIds: List<String>,
+    val vehicleModel: String, val vehicleColor: String, val licensePlate: String, val status: String,
+)
+@JsonClass(generateAdapter = true) data class PilotTripDto(
+    val rideId: String, val status: String, val pickupName: String, val dropoffName: String, val earningPaise: Long, val createdAt: Long,
+)
+@JsonClass(generateAdapter = true) data class PilotHistoryResponse(val rides: List<PilotTripDto>)
+
+// ---- Push
+@JsonClass(generateAdapter = true) data class DeviceBody(val token: String)
+
 // ---- Safety / config
+@JsonClass(generateAdapter = true) data class SosDto(
+    val sosId: String, val contactStatus: String, val contactPhoneEnding: String? = null, val emergencyServicesContacted: Boolean = false,
+)
 @JsonClass(generateAdapter = true) data class SosBody(val lat: Double?, val lng: Double?, val rideId: String?)
 @JsonClass(generateAdapter = true) data class ServerConfigDto(
     val authProvider: String?,

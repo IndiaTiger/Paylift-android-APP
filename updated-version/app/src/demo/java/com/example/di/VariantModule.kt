@@ -23,7 +23,8 @@ import okhttp3.Interceptor
 object VariantModule {
     fun interceptors(): List<Interceptor> = emptyList()
 
-    fun paymentCheckout(client: ApiClient, config: AppConfig): PaymentCheckout = TestGatewayCheckout(client)
+    @Suppress("UNUSED_PARAMETER")
+    fun paymentCheckout(context: Context, client: ApiClient, config: AppConfig): PaymentCheckout = TestGatewayCheckout(client)
 
     fun createContainer(context: Context, config: AppConfig): AppContainer {
         val prefs = context.getSharedPreferences("paylift_demo_engine", Context.MODE_PRIVATE)

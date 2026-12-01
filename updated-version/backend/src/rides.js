@@ -9,6 +9,7 @@ const { ApiError, id, requireString, requireInt, haversineMeters } = require('./
 const ledger = require('./ledger');
 const fare = require('./fare');
 const locations = require('./locations');
+const notifications = require('./notifications');
 
 const S = {
   REQUESTED: 'REQUESTED', SEARCHING: 'SEARCHING', ASSIGNED: 'ASSIGNED', PILOT_ACCEPTED: 'PILOT_ACCEPTED',
@@ -88,6 +89,7 @@ function transition(db, rideId, to, actor, extra = {}, sideEffects) {
     db.prepare('INSERT INTO ride_events (ride_id, from_status, to_status, actor, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(rideId, ride.status, to, actor, Date.now());
     if (sideEffects) sideEffects(ride);
+    notifications.rideChanged(db, ride, to, extra.pilot_id, actor);
     return getRide(db, rideId);
   });
 }
@@ -134,6 +136,7 @@ async function quote(db, cfg, user, body) {
  * i.e. exactly the amount the rider was shown. Idempotent on (rider, Idempotency-Key).
  */
 function request(db, cfg, user, body, idempotencyKey) {
+  if (user.role !== 'rider') throw new ApiError(403, 'RIDER_ONLY', 'Pilot accounts cannot book rides');
   const key = requireString(idempotencyKey, 'Idempotency-Key', { max: 100 });
   const quoteId = requireString(body.quoteId, 'quoteId', { max: 64 });
   const created = db.tx(() => {
@@ -165,24 +168,58 @@ function request(db, cfg, user, body, idempotencyKey) {
     ledger.holdForRide(db, user.id, rideId, q.total_paise);
     return transition(db, rideId, S.SEARCHING, 'system', { search_started_at: now });
   });
-  tryDispatch(db, created.id);
+  tryDispatch(db, cfg, created.id);
   return getRide(db, created.id);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Dispatch
 
-function tryDispatch(db, rideId) {
+/** A real pilot must have reported a recent location; simulated pilots never report one. */
+function isReachable(cfg, pilot) {
+  return pilot.is_simulated === 1 || Date.now() - pilot.location_updated_at <= cfg.pilotLocationMaxAgeSec * 1000;
+}
+
+/** Returns the ride to the search pool without offering it to this pilot again. No money moves. */
+function releaseFromPilot(db, rideId, allowed, actor, reason, extra = {}) {
+  return db.tx(() => {
+    const ride = getRide(db, rideId);
+    if (!ride || !allowed.includes(ride.status)) {
+      throw new ApiError(409, 'INVALID_TRANSITION', `Cannot release a ride in ${ride?.status}`, { status: ride?.status });
+    }
+    // A new start code, so the previous pilot cannot use one they were already told.
+    const startOtp = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+    return transition(db, rideId, S.SEARCHING, actor,
+      { pilot_id: null, assigned_at: null, start_otp: startOtp, otp_failed_attempts: 0, otp_locked_until: null, ...extra },
+      (before) => {
+        db.prepare('INSERT OR IGNORE INTO ride_rejections (ride_id, pilot_id, reason, created_at) VALUES (?, ?, ?, ?)')
+          .run(rideId, before.pilot_id, reason, Date.now());
+        setPilotStatus(db, before.pilot_id, 'AVAILABLE');
+      });
+  });
+}
+
+/** The assigned pilot declines an offer they have not accepted. */
+function reject(db, cfg, user, rideId) {
+  requirePilotOf(db, user, getVisible(db, user, rideId));
+  releaseFromPilot(db, rideId, [S.ASSIGNED], 'pilot', 'REJECTED');
+  tryDispatch(db, cfg, rideId);
+  return { ok: true };
+}
+
+function tryDispatch(db, cfg, rideId) {
   try {
     return db.tx(() => {
       const ride = getRide(db, rideId);
       if (!ride || ride.status !== S.SEARCHING) return null;
       const pickup = JSON.parse(ride.pickup_json);
       const candidates = db.prepare("SELECT * FROM pilots WHERE status = 'AVAILABLE'").all()
-        .filter((p) => p.vehicle_ids.split(',').includes(ride.vehicle_id))
+        .filter((p) => p.vehicle_ids.split(',').includes(ride.vehicle_id) && isReachable(cfg, p))
+        .filter((p) => !db.prepare('SELECT 1 FROM ride_rejections WHERE ride_id = ? AND pilot_id = ?').get(rideId, p.id))
         .map((p) => ({ p, d: haversineMeters(pickup, p) }))
         .filter((c) => c.d <= DISPATCH_RADIUS_M)
-        .sort((a, b) => a.d - b.d);
+        // Real pilots before simulated ones, then nearest first.
+        .sort((a, b) => a.p.is_simulated - b.p.is_simulated || a.d - b.d);
       if (!candidates.length) return null;
       return assign(db, rideId, candidates[0].p.id, 'dispatcher');
     });
@@ -202,12 +239,21 @@ function assign(db, rideId, pilotId, actor) {
     // Claim the pilot atomically: prevents one pilot being assigned to two rides.
     const claimed = db.prepare("UPDATE pilots SET status = 'BUSY' WHERE id = ? AND status = 'AVAILABLE'").run(pilotId);
     if (claimed.changes !== 1) throw new ApiError(409, 'PILOT_UNAVAILABLE', 'Pilot is not available');
-    return transition(db, rideId, S.ASSIGNED, actor, { pilot_id: pilotId });
+    return transition(db, rideId, S.ASSIGNED, actor, { pilot_id: pilotId, assigned_at: Date.now() });
   });
 }
 
 /** Periodic housekeeping: dispatch searching rides, expire searches that took too long. */
 function tick(db, cfg) {
+  const ignored = db.prepare("SELECT id FROM rides WHERE status = 'ASSIGNED' AND assigned_at IS NOT NULL AND assigned_at < ?")
+    .all(Date.now() - cfg.offerTimeoutSec * 1000);
+  for (const r of ignored) {
+    try {
+      releaseFromPilot(db, r.id, [S.ASSIGNED], 'system', 'OFFER_EXPIRED');
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e; // accepted or cancelled in the meantime
+    }
+  }
   const searching = db.prepare("SELECT id, search_started_at FROM rides WHERE status = 'SEARCHING'").all();
   for (const r of searching) {
     if (r.search_started_at && Date.now() - r.search_started_at > cfg.searchTimeoutSec * 1000) {
@@ -217,7 +263,7 @@ function tick(db, cfg) {
         if (!(e instanceof ApiError)) throw e;
       }
     } else {
-      tryDispatch(db, r.id);
+      tryDispatch(db, cfg, r.id);
     }
   }
 }
@@ -235,8 +281,8 @@ function cancel(db, cfg, user, rideId, body) {
   // A pilot backing out before the trip starts returns the ride to the search pool; the rider's
   // hold stays in place and no money moves.
   requirePilotOf(db, user, ride);
-  return transition(db, rideId, S.SEARCHING, 'pilot', { pilot_id: null, search_started_at: Date.now() },
-    (before) => setPilotStatus(db, before.pilot_id, 'AVAILABLE'));
+  return releaseFromPilot(db, rideId, TRANSITIONS[S.SEARCHING].filter((s) => s !== S.REQUESTED), 'pilot', 'PILOT_CANCELLED',
+    { search_started_at: Date.now() });
 }
 
 function pilotAction(db, user, rideId, to) {
@@ -311,7 +357,13 @@ function postMessage(db, user, rideId, body) {
   if (TERMINAL.has(ride.status)) throw new ApiError(409, 'RIDE_ENDED', 'Ride has ended');
   const text = requireString(body.body, 'body', { max: 500 });
   const m = { id: id('msg'), senderRole: ride.rider_id === user.id ? 'rider' : 'pilot', body: text, createdAt: Date.now() };
-  db.prepare('INSERT INTO ride_messages (id, ride_id, sender_role, body, created_at) VALUES (?, ?, ?, ?, ?)').run(m.id, rideId, m.senderRole, text, m.createdAt);
+  const pilotUserId = db.prepare('SELECT user_id FROM pilots WHERE id = ?').get(ride.pilot_id)?.user_id;
+  db.tx(() => {
+    db.prepare('INSERT INTO ride_messages (id, ride_id, sender_role, body, created_at) VALUES (?, ?, ?, ?, ?)').run(m.id, rideId, m.senderRole, text, m.createdAt);
+    const to = m.senderRole === 'rider' ? pilotUserId : ride.rider_id;
+    // Message text is left out so it never appears on a lock screen.
+    if (to) notifications.enqueue(db, to, 'RIDE_MESSAGE', rideId, ['New message', 'Open the app to read it.']);
+  });
   return m;
 }
 
@@ -357,8 +409,11 @@ function toDto(db, ride, viewer) {
     pilot: pilot ? {
       pilotId: pilot.id, name: pilot.name, rating: pilot.rating, totalTrips: pilot.total_trips,
       vehicleModel: pilot.vehicle_model, vehicleColor: pilot.vehicle_color, licensePlate: pilot.license_plate,
-      avatarInitials: pilot.avatar_initials, location: { lat: pilot.lat, lng: pilot.lng, updatedAt: pilot.location_updated_at },
+      avatarInitials: pilot.avatar_initials,
+      // Live location is shared only while the ride is active.
+      location: TERMINAL.has(ride.status) ? null : { lat: pilot.lat, lng: pilot.lng, updatedAt: pilot.location_updated_at },
     } : null,
+    riderName: isRider ? null : db.prepare('SELECT name FROM users WHERE id = ?').get(ride.rider_id)?.name || null,
     progressFraction: progressFraction(ride, pilot),
     cancelReason: ride.cancel_reason,
     cancelledBy: ride.cancelled_by,
@@ -383,5 +438,5 @@ function activeForUser(db, user) {
 module.exports = {
   S, TERMINAL, TRANSITIONS, canTransition, quote, request, transition, tryDispatch, assign, tick, cancel, pilotAction,
   verifyStartOtp, complete, rate, postMessage, listMessages, toDto, listForRider, activeForUser, getVisible, getRide,
-  pilotForUser, settleUnfinished,
+  pilotForUser, settleUnfinished, reject, isReachable,
 };

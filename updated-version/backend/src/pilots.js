@@ -1,15 +1,18 @@
 'use strict';
 // Pilot availability / location and the development pilot simulator.
-const { ApiError, requireLatLng, haversineMeters, id } = require('./util');
+const { ApiError, requireLatLng, requireString, haversineMeters, id } = require('./util');
+const { VEHICLES } = require('./fare');
+const { normalizePhone } = require('./auth');
 const rides = require('./rides');
 
-function nearby(db, query) {
+function nearby(db, cfg, query) {
   const lat = Number(query.lat);
   const lng = Number(query.lng);
   const point = requireLatLng({ lat, lng }, 'point');
   const vehicleId = typeof query.vehicleId === 'string' ? query.vehicleId : null;
   const radius = Math.min(Number(query.radiusMeters) || 5000, 20000);
   const list = db.prepare("SELECT * FROM pilots WHERE status = 'AVAILABLE'").all()
+    .filter((p) => rides.isReachable(cfg, p))
     .filter((p) => !vehicleId || p.vehicle_ids.split(',').includes(vehicleId))
     .map((p) => ({ p, d: haversineMeters(point, p) }))
     .filter((x) => x.d <= radius)
@@ -40,14 +43,80 @@ function updateLocation(db, user, body) {
   return { ok: true };
 }
 
-function setAvailability(db, user, body) {
+function setAvailability(db, cfg, user, body) {
   const pilot = requirePilot(db, user);
   const status = body.status;
   if (!['AVAILABLE', 'OFFLINE'].includes(status)) throw new ApiError(400, 'VALIDATION_ERROR', 'status must be AVAILABLE or OFFLINE');
+  if (status === 'AVAILABLE' && !rides.isReachable(cfg, pilot)) {
+    throw new ApiError(409, 'LOCATION_REQUIRED', 'Share your current location before going online');
+  }
   // A pilot on an active ride stays BUSY until the ride ends.
   const res = db.prepare("UPDATE pilots SET status = ? WHERE id = ? AND status != 'BUSY'").run(status, pilot.id);
   if (res.changes !== 1) throw new ApiError(409, 'PILOT_BUSY', 'Cannot change availability during a ride');
   return { ok: true, status };
+}
+
+function me(db, user) {
+  const p = requirePilot(db, user);
+  return {
+    pilotId: p.id, name: p.name, rating: p.rating, totalTrips: p.total_trips, vehicleIds: p.vehicle_ids.split(','),
+    vehicleModel: p.vehicle_model, vehicleColor: p.vehicle_color, licensePlate: p.license_plate, status: p.status,
+    locationUpdatedAt: p.location_updated_at,
+  };
+}
+
+/** Finished rides. Earnings are the pilot's share of the fare; no payout system exists. */
+function history(db, user) {
+  const p = requirePilot(db, user);
+  const rows = db.prepare("SELECT * FROM rides WHERE pilot_id = ? AND status IN ('COMPLETED','CANCELLED','FAILED') ORDER BY created_at DESC LIMIT 50").all(p.id);
+  return {
+    rides: rows.map((r) => ({
+      rideId: r.id, status: r.status, pickupName: JSON.parse(r.pickup_json).name, dropoffName: JSON.parse(r.dropoff_json).name,
+      earningPaise: r.status === 'COMPLETED' ? JSON.parse(r.fare_json).pilotEarningPaise : 0, createdAt: r.created_at,
+    })),
+  };
+}
+
+function insertPilot(db, { phone, name, vehicleIds, vehicleModel, vehicleColor, licensePlate }) {
+  return db.tx(() => {
+    if (db.prepare('SELECT 1 FROM users WHERE phone = ?').get(phone)) {
+      throw new ApiError(409, 'PHONE_IN_USE', 'This phone number already has an account');
+    }
+    const now = Date.now();
+    const userId = id('usr');
+    const pilotId = id('plt');
+    const initials = name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase();
+    db.prepare("INSERT INTO users (id, phone, role, name, created_at, updated_at) VALUES (?, ?, 'pilot', ?, ?, ?)").run(userId, phone, name, now, now);
+    // No location yet, so the pilot cannot go online before sharing one.
+    db.prepare(`INSERT INTO pilots (id, user_id, name, rating, total_trips, vehicle_ids, vehicle_model, vehicle_color, license_plate,
+                avatar_initials, status, lat, lng, location_updated_at, is_simulated)
+                VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'OFFLINE', 0, 0, 0, 0)`)
+      .run(pilotId, userId, name, vehicleIds.join(','), vehicleModel, vehicleColor, licensePlate, initials);
+    return { pilotId, userId };
+  });
+}
+
+/** Operator onboarding. Licence and vehicle checks must happen before this call. */
+function onboard(db, body) {
+  const vehicleIds = body.vehicleIds;
+  if (!Array.isArray(vehicleIds) || !vehicleIds.length || vehicleIds.some((v) => !Object.hasOwn(VEHICLES, v))) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'vehicleIds must list known vehicle ids');
+  }
+  return insertPilot(db, {
+    phone: normalizePhone(body.phone),
+    name: requireString(body.name, 'name', { max: 80 }),
+    vehicleIds: [...new Set(vehicleIds)],
+    vehicleModel: requireString(body.vehicleModel, 'vehicleModel', { max: 80 }),
+    vehicleColor: requireString(body.vehicleColor, 'vehicleColor', { max: 40 }),
+    licensePlate: requireString(body.licensePlate, 'licensePlate', { max: 20 }),
+  });
+}
+
+/** Demo only: one real (not simulated) driver account to sign in with. */
+function ensureDemoDriver(db, rawPhone) {
+  const phone = normalizePhone(rawPhone);
+  if (db.prepare('SELECT 1 FROM users WHERE phone = ?').get(phone)) return;
+  insertPilot(db, { phone, name: 'Demo Driver', vehicleIds: Object.keys(VEHICLES), vehicleModel: 'Demo vehicle', vehicleColor: 'White', licensePlate: 'DEMO-0001' });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -80,7 +149,8 @@ function seedDevPilots(db) {
  * exercised end to end without a pilot device.
  */
 function simulatorStep(db) {
-  const active = db.prepare(`SELECT * FROM rides WHERE pilot_id IS NOT NULL AND status IN
+  // Never moves a ride that belongs to a real driver.
+  const active = db.prepare(`SELECT * FROM rides WHERE pilot_id IN (SELECT id FROM pilots WHERE is_simulated = 1) AND status IN
     ('ASSIGNED','PILOT_ACCEPTED','PILOT_ARRIVING','ARRIVED','OTP_VERIFIED','IN_PROGRESS')`).all();
   for (const ride of active) {
     const pilot = db.prepare('SELECT * FROM pilots WHERE id = ?').get(ride.pilot_id);
@@ -109,4 +179,4 @@ function simulatorStep(db) {
   }
 }
 
-module.exports = { nearby, updateLocation, setAvailability, seedDevPilots, simulatorStep, DEV_PILOTS };
+module.exports = { me, history, onboard, ensureDemoDriver, nearby, updateLocation, setAvailability, seedDevPilots, simulatorStep, DEV_PILOTS };

@@ -129,6 +129,28 @@ class RepositoryAndDatabaseTest {
         assertEquals(30_000L, dao.wallet().first()!!.balancePaise)
     }
 
+    @Test
+    fun `cancelled checkout the gateway may still confirm stays tracked, and expires after a week`() = runBlocking {
+        val fake = FakePaymentService()
+        // Real-gateway behaviour: a client-reported cancellation leaves the order PENDING.
+        val gateway = object : com.example.services.PaymentService by fake {
+            override suspend fun verify(order: com.example.services.PaymentOrder, result: CheckoutResult) =
+                Outcome.Success(PaymentStatus.PENDING to fake.wallet())
+        }
+        val profile = ProfileRepository(userService, walletService, dao)
+        val repo = PaymentRepository(gateway, FakeCheckout { Outcome.Success(CheckoutResult.Cancelled) }, dao, profile)
+        assertEquals(TopUpResult.Cancelled, (repo.topUp(10_000, "late") as Outcome.Success).value)
+        val pending = dao.pendingPayments().single()
+
+        assertEquals(0, repo.reconcilePending())
+        assertEquals(1, dao.pendingPayments().size)
+
+        dao.deletePendingPayment(pending.paymentId)
+        dao.insertPendingPayment(pending.copy(createdAt = 0))
+        assertEquals(0, repo.reconcilePending())
+        assertTrue(dao.pendingPayments().isEmpty())
+    }
+
     // ------------------------------------------------------------------ Rides
     @Test
     fun `double-tap ride request creates one ride`() = runBlocking {

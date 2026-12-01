@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS otp_requests (
   expires_at INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   consumed INTEGER NOT NULL DEFAULT 0,
+  provider_ref TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_requests(phone, created_at);
@@ -116,6 +117,18 @@ CREATE TABLE IF NOT EXISTS payments (
   updated_at INTEGER NOT NULL,
   UNIQUE (user_id, idempotency_key),
   CHECK (refunded_paise <= amount_paise)
+);
+
+-- A refund is recorded (and the wallet debited) BEFORE the provider is called. PENDING means the
+-- provider result is unknown or failed: retry with the same id, never with a new one.
+CREATE TABLE IF NOT EXISTS refunds (
+  id TEXT PRIMARY KEY,
+  payment_id TEXT NOT NULL REFERENCES payments(id),
+  amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+  status TEXT NOT NULL CHECK (status IN ('PENDING','PROCESSED')),
+  provider_refund_id TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS webhook_events (
@@ -226,6 +239,34 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
   PRIMARY KEY (user_id, key, route)
 );
 
+-- Pilots who rejected, dropped or ignored a ride are not offered it again.
+CREATE TABLE IF NOT EXISTS ride_rejections (
+  ride_id TEXT NOT NULL REFERENCES rides(id),
+  pilot_id TEXT NOT NULL REFERENCES pilots(id),
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (ride_id, pilot_id)
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  device_token TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING','ACCEPTED','FAILED','UNREGISTERED','EXPIRED','DROPPED')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON notification_outbox(status, next_attempt_at);
+
 CREATE TABLE IF NOT EXISTS sos_events (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id),
@@ -242,11 +283,32 @@ function open(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA synchronous = FULL;'); // committed money changes survive a power loss
   db.exec(SCHEMA);
   // Additive column migration for databases created before the start-OTP attempt limit.
   const rideCols = db.prepare('PRAGMA table_info(rides)').all().map((c) => c.name);
   if (!rideCols.includes('otp_failed_attempts')) db.exec('ALTER TABLE rides ADD COLUMN otp_failed_attempts INTEGER NOT NULL DEFAULT 0');
   if (!rideCols.includes('otp_locked_until')) db.exec('ALTER TABLE rides ADD COLUMN otp_locked_until INTEGER');
+  const otpCols = db.prepare('PRAGMA table_info(otp_requests)').all().map((c) => c.name);
+  if (!otpCols.includes('provider_ref')) db.exec('ALTER TABLE otp_requests ADD COLUMN provider_ref TEXT');
+  const addColumn = (table, column, definition) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  };
+  addColumn('rides', 'assigned_at', 'INTEGER');
+  // Pilots that predate this column were all seeded for the simulator.
+  addColumn('pilots', 'is_simulated', 'INTEGER NOT NULL DEFAULT 1');
+  addColumn('sos_events', 'contact_phone', 'TEXT');
+  addColumn('sos_events', 'provider_ref', 'TEXT');
+  addColumn('sos_events', 'idempotency_key', 'TEXT');
+  addColumn('sos_events', 'acknowledged_at', 'INTEGER');
+  addColumn('sos_events', 'updated_at', 'INTEGER');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uniq_sos_key ON sos_events(user_id, idempotency_key)');
+  // Refunds made before the refunds table existed were already completed with the provider.
+  db.exec(`INSERT INTO refunds (id, payment_id, amount_paise, status, created_at, updated_at)
+           SELECT substr(reference, 13), payment_id, amount_paise, 'PROCESSED', created_at, created_at
+           FROM ledger_entries WHERE type = 'TOPUP_REFUND' AND payment_id IS NOT NULL
+             AND substr(reference, 13) NOT IN (SELECT id FROM refunds)`);
   let depth = 0;
   /** Runs fn inside a single IMMEDIATE transaction (nested calls join the outer one). */
   db.tx = (fn) => {
