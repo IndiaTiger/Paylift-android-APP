@@ -33,6 +33,8 @@ import com.example.services.OtpChallenge
 import com.example.services.ProfilePatch
 import com.example.services.Ride
 import com.example.services.RideQuote
+import com.example.push.PushEvents
+import com.example.services.SosContactStatus
 import com.example.services.SosResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,6 +47,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class AppNavTab {
     RIDE,
@@ -77,7 +80,7 @@ sealed interface QuoteUiState {
 sealed interface SosUiState {
     data object Idle : SosUiState
     data object Sending : SosUiState
-    data object Dispatched : SosUiState
+    data class Recorded(val contact: SosContactStatus, val phoneEnding: String?) : SosUiState
     data class Unavailable(val message: String) : SosUiState
 }
 
@@ -199,6 +202,10 @@ class PayLiftViewModel @JvmOverloads constructor(
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
+    val pushConfigured: Boolean get() = container.push?.isConfigured == true
+    val mapRenderer get() = container.mapRenderer
+
+    private var sosJob: Job? = null
     private var rideObserverJob: Job? = null
     private var messagesJob: Job? = null
     private var quoteJob: Job? = null
@@ -215,6 +222,7 @@ class PayLiftViewModel @JvmOverloads constructor(
                 toast(AppError.Unauthorized.message)
             }
         }
+        viewModelScope.launch { PushEvents.refresh.collect { onForeground() } }
         registerConnectivity()
         if (container.session.isSignedIn) refreshAll()
     }
@@ -281,6 +289,7 @@ class PayLiftViewModel @JvmOverloads constructor(
             }
             loadDefaultPlaces()
             refreshNearbyEta()
+            if (_auth.value is AuthUiState.SignedIn) container.push?.register()
         }
     }
 
@@ -548,6 +557,7 @@ class PayLiftViewModel @JvmOverloads constructor(
             } else ride.durationMinutes.toInt(),
             escrowLocked = true,
             routeWaypoints = ride.polyline,
+            pilotLocation = ride.pilot?.location,
             chatMessages = current?.takeIf { it.rideId == ride.rideId }?.chatMessages.orEmpty(),
         )
         if (current?.status != ride.status && current?.rideId == ride.rideId) {
@@ -689,22 +699,36 @@ class PayLiftViewModel @JvmOverloads constructor(
     // ================================================================== Modals / safety / call
     fun openSosModal(open: Boolean) {
         _showSosModal.value = open
-        if (!open) _sosState.value = SosUiState.Idle
+        if (!open) {
+            sosJob?.cancel()
+            _sosState.value = SosUiState.Idle
+        }
         triggerHaptic()
     }
 
     fun triggerSos() {
         if (_sosState.value == SosUiState.Sending) return
         _sosState.value = SosUiState.Sending
-        val ride = _activeRide.value
-        val p = ride?.pickup ?: _pickup.value
-        viewModelScope.launch {
-            _sosState.value = when (val r = container.triggerSos(p.latitude.takeIf { p.isSelected }, p.longitude.takeIf { p.isSelected }, ride?.rideId)) {
+        val rideId = _activeRide.value?.rideId
+        sosJob = viewModelScope.launch {
+            // Only the device's real position is sent. The pickup point could send help to the
+            // wrong place, so without a quick fix the alert goes out without a location.
+            val fix = withTimeoutOrNull(SOS_LOCATION_TIMEOUT_MS) { container.locations.currentFix() }
+            var recorded: SosResult.Recorded? = null
+            _sosState.value = when (val r = container.triggerSos(fix?.first, fix?.second, rideId)) {
                 is Outcome.Success -> when (val res = r.value) {
-                    SosResult.Dispatched -> SosUiState.Dispatched
+                    is SosResult.Recorded -> { recorded = res; SosUiState.Recorded(res.contact, res.phoneEnding) }
                     is SosResult.Unavailable -> SosUiState.Unavailable(res.message)
                 }
-                is Outcome.Failure -> SosUiState.Unavailable("Emergency alert could not be sent (${r.error.message}). Call 112 directly.")
+                is Outcome.Failure -> SosUiState.Unavailable("Couldn't confirm your alert (${r.error.message}).")
+            }
+            // "Accepted" only means queued, so check for delivery for a short while.
+            var checks = 0
+            while (recorded?.contact == SosContactStatus.ACCEPTED && checks++ < SOS_STATUS_CHECKS) {
+                delay(SOS_STATUS_INTERVAL_MS)
+                val update = (container.safety.sosStatus(recorded.sosId) as? Outcome.Success)?.value as? SosResult.Recorded ?: continue
+                recorded = update
+                _sosState.value = SosUiState.Recorded(update.contact, update.phoneEnding)
             }
         }
     }
@@ -779,5 +803,11 @@ class PayLiftViewModel @JvmOverloads constructor(
         } catch (_: Exception) {
             // Haptics are cosmetic; devices without a vibrator are fine.
         }
+    }
+
+    private companion object {
+        const val SOS_LOCATION_TIMEOUT_MS = 3_000L
+        const val SOS_STATUS_INTERVAL_MS = 4_000L
+        const val SOS_STATUS_CHECKS = 15
     }
 }

@@ -102,7 +102,8 @@ fun ActiveRideHUD(
                 isTwoWheeler = rideState.vehicleOption.group == VehicleTypeGroup.TWO_WHEELER,
                 speedKmph = rideState.speedKmph,
                 activeRideActive = true,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                pilotLocation = rideState.pilotLocation
             )
 
             // Live Telemetry HUD Card Floating on Map

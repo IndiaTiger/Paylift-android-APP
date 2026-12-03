@@ -4,9 +4,12 @@
 //   dev    : static Dehradun place list + great-circle x winding-factor routing. Results are
 //            labelled source="dev-*" so nobody can mistake them for real road data.
 //            Refused in production (config.js).
+//   osm    : real OpenStreetMap data via Photon + OSRM, no key (src/providers/osm.js).
 //   google : Google Geocoding API + Routes API using MAPS_SERVER_KEY (server-side key).
 //            Implemented against the public API documentation but NOT verified in this
 //            repository because no key was available.
+const { osmAdapter } = require('./providers/osm');
+const { requestJson } = require('./providers/http');
 const { ApiError, requireLatLng, requireString, haversineMeters } = require('./util');
 
 const DEV_PLACES = [
@@ -80,9 +83,10 @@ function decodePolyline(str) {
 
 function googleAdapter(key) {
   const get = async (url) => {
-    const r = await fetch(url);
-    if (!r.ok) throw new ApiError(502, 'MAPS_UPSTREAM_ERROR', `Maps provider HTTP ${r.status}`);
-    return r.json();
+    const j = await requestJson(url, { errorCode: 'MAPS_UPSTREAM_ERROR' });
+    // Geocoding reports bad keys and quota errors in the body with HTTP 200.
+    if (!['OK', 'ZERO_RESULTS'].includes(j.status)) throw new ApiError(502, 'MAPS_UPSTREAM_ERROR', 'Maps provider rejected the request');
+    return j;
   };
   const toPlace = (res) => ({
     name: res.address_components?.[0]?.long_name || res.formatted_address,
@@ -95,6 +99,7 @@ function googleAdapter(key) {
   return {
     name: 'google',
     async geocode(query) {
+      if (!query) return [];
       const j = await get(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(query)}&key=${key}`);
       return (j.results || []).map(toPlace);
     },
@@ -104,8 +109,9 @@ function googleAdapter(key) {
       return { ...toPlace(j.results[0]), lat: p.lat, lng: p.lng };
     },
     async route(o, d) {
-      const r = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+      const r = await requestJson('https://routes.googleapis.com/directions/v2:computeRoutes', {
         method: 'POST',
+        errorCode: 'MAPS_UPSTREAM_ERROR',
         headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline' },
         body: JSON.stringify({
           origin: { location: { latLng: { latitude: o.lat, longitude: o.lng } } },
@@ -113,8 +119,7 @@ function googleAdapter(key) {
           travelMode: 'DRIVE',
         }),
       });
-      if (!r.ok) throw new ApiError(502, 'MAPS_UPSTREAM_ERROR', `Routing provider HTTP ${r.status}`);
-      const route = (await r.json()).routes?.[0];
+      const route = r.routes?.[0];
       if (!route) throw new ApiError(422, 'NO_ROUTE', 'No route between these points');
       return {
         distanceMeters: route.distanceMeters,
@@ -126,7 +131,10 @@ function googleAdapter(key) {
   };
 }
 
+const osmCache = new Map();
+
 function adapterFor(cfg) {
+  if (cfg.mapsProvider === 'osm') return osmAdapter(cfg, decodePolyline, osmCache);
   if (cfg.mapsProvider === 'dev') return devAdapter;
   if (cfg.mapsProvider === 'google' && cfg.mapsServerKey) return googleAdapter(cfg.mapsServerKey);
   return null;

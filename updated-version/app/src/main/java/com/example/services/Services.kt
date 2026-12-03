@@ -1,5 +1,6 @@
 package com.example.services
 
+import com.example.core.AppError
 import com.example.core.Outcome
 import com.example.domain.FareQuote
 import com.example.domain.LocationPoint
@@ -213,13 +214,25 @@ interface NotificationService {
     fun rideUpdates(rideId: String): Flow<Outcome<Ride>>
 }
 
+/** What is known about the text to the emergency contact. PayLift never contacts 112 itself. */
+enum class SosContactStatus {
+    ACCEPTED, DELIVERED, FAILED, NO_CONTACT, INVALID_CONTACT, RATE_LIMITED, SIMULATED, UNKNOWN;
+
+    companion object {
+        /** Anything unrecognised is UNKNOWN, never a success. */
+        fun parse(s: String) = entries.firstOrNull { it.name == s } ?: UNKNOWN
+    }
+}
+
 sealed interface SosResult {
-    /** An emergency integration actually accepted the alert. */
-    data object Dispatched : SosResult
-    /** No integration exists; nothing was transmitted. */
+    /** The backend recorded the event. [contact] says whether the emergency contact was reached. */
+    data class Recorded(val sosId: String, val contact: SosContactStatus, val phoneEnding: String?) : SosResult
+    /** No provider is configured, so nobody was contacted. */
     data class Unavailable(val message: String) : SosResult
 }
 
 interface SafetyService {
     suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?): Outcome<SosResult>
+    suspend fun sosStatus(sosId: String): Outcome<SosResult> =
+        Outcome.Failure(AppError.NotConfigured("SOS", "SOS status is not available"))
 }

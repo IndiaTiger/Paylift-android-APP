@@ -32,6 +32,10 @@ import com.example.api.dto.RouteDto
 import com.example.api.dto.ServerConfigDto
 import com.example.api.dto.SessionResponse
 import com.example.api.dto.SosBody
+import com.example.api.dto.SosDto
+import com.example.api.dto.DeviceBody
+import com.example.api.dto.PilotProfileDto
+import com.example.api.dto.PilotHistoryResponse
 import com.example.api.dto.TestCheckoutBody
 import com.example.api.dto.TestCheckoutResponse
 import com.example.api.dto.UserDto
@@ -99,6 +103,7 @@ interface PayLiftApi {
 
     // Pilot-side lifecycle (used by a pilot build of the app; guarded server-side by role)
     @POST("rides/{id}/accept") suspend fun acceptRide(@Path("id") rideId: String): RideDto
+    @POST("rides/{id}/reject") suspend fun rejectRide(@Path("id") rideId: String): OkResponse
     @POST("rides/{id}/arriving") suspend fun markArriving(@Path("id") rideId: String): RideDto
     @POST("rides/{id}/arrived") suspend fun markArrived(@Path("id") rideId: String): RideDto
     @POST("rides/{id}/verify-otp") suspend fun verifyStartOtp(@Path("id") rideId: String, @Body body: VerifyStartOtpBody): RideDto
@@ -107,11 +112,18 @@ interface PayLiftApi {
 
     // Pilots
     @GET("pilots/nearby") suspend fun nearbyPilots(@Query("lat") lat: Double, @Query("lng") lng: Double, @Query("vehicleId") vehicleId: String?): NearbyPilotsResponse
+    @GET("pilots/me") suspend fun pilotProfile(): PilotProfileDto
+    @GET("pilots/me/rides") suspend fun pilotHistory(): PilotHistoryResponse
     @POST("pilots/me/location") suspend fun updatePilotLocation(@Body body: LatLngDto): OkResponse
     @POST("pilots/me/availability") suspend fun setPilotAvailability(@Body body: AvailabilityBody): OkResponse
 
     // Safety
-    @POST("safety/sos") suspend fun sos(@Body body: SosBody): OkResponse
+    @POST("safety/sos") suspend fun sos(@Header("Idempotency-Key") idempotencyKey: String, @Body body: SosBody): SosDto
+    @GET("safety/sos/{id}") suspend fun sosStatus(@Path("id") sosId: String): SosDto
+
+    // Push devices
+    @POST("devices") suspend fun registerDevice(@Body body: DeviceBody): OkResponse
+    @POST("devices/unregister") suspend fun unregisterDevice(@Body body: DeviceBody): OkResponse
 
     companion object {
         /** Place DTO helper. */

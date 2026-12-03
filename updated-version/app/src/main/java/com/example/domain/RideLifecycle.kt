@@ -106,7 +106,9 @@ data class ActiveRideState(
     /** True while the fare is held by the server ledger. */
     val escrowLocked: Boolean = true,
     val routeWaypoints: List<Pair<Double, Double>> = emptyList(),
-    val chatMessages: List<ChatMessage> = emptyList()
+    val chatMessages: List<ChatMessage> = emptyList(),
+    /** Last position the pilot reported, or null. Never estimated. */
+    val pilotLocation: Pair<Double, Double>? = null,
 )
 
 data class ChatMessage(

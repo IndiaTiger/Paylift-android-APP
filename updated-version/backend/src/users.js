@@ -53,6 +53,10 @@ function deleteAccount(db, user) {
       .run(Date.now(), user.id);
     db.prepare('UPDATE sessions SET revoked = 1 WHERE user_id = ?').run(user.id);
     db.prepare('DELETE FROM addresses WHERE user_id = ?').run(user.id);
+    db.prepare('DELETE FROM notification_outbox WHERE user_id = ?').run(user.id);
+    db.prepare('DELETE FROM devices WHERE user_id = ?').run(user.id);
+    db.prepare('UPDATE sos_events SET contact_phone = NULL, lat = NULL, lng = NULL WHERE user_id = ?').run(user.id);
+    db.prepare("UPDATE pilots SET status = 'OFFLINE' WHERE user_id = ?").run(user.id);
     // Ledger entries and ride records are retained (financial record keeping), detached from PII.
     return { deleted: true };
   });
@@ -78,16 +82,4 @@ function deleteAddress(db, user, addressId) {
   return { deleted: true };
 }
 
-/**
- * SOS. No emergency-dispatch integration exists, so this records the event and reports honestly
- * that nothing was transmitted. The client must then direct the user to dial 112 themselves.
- */
-function sos(db, user, body) {
-  let point = null;
-  try { point = requireLatLng(body, 'location'); } catch { point = null; }
-  db.prepare("INSERT INTO sos_events (id, user_id, ride_id, lat, lng, outcome, created_at) VALUES (?, ?, ?, ?, ?, 'NOT_CONFIGURED', ?)")
-    .run(id('sos'), user.id, typeof body.rideId === 'string' ? body.rideId : null, point?.lat ?? null, point?.lng ?? null, Date.now());
-  throw new ApiError(503, 'SOS_NOT_CONFIGURED', 'Emergency dispatch integration is not configured. Call 112 directly.');
-}
-
-module.exports = { toDto, patch, deleteAccount, listAddresses, addAddress, deleteAddress, sos };
+module.exports = { toDto, patch, deleteAccount, listAddresses, addAddress, deleteAddress };

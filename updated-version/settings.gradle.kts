@@ -25,3 +25,7 @@ dependencyResolutionManagement {
 rootProject.name = "PayLift"
 
 include(":app")
+
+include(":core")
+
+include(":driver")

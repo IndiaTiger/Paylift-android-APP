@@ -1,31 +1,38 @@
 # Production readiness
 
-Status: **NOT PRODUCTION READY**. The code is complete and verified locally. External integrations and deployment are not done.
+Status: **NOT PRODUCTION READY.** It is ready to demonstrate and configure. Live providers (other than OpenStreetMap) and deployment have not been verified. See the [integration status](API_INTEGRATION_GUIDE.md), [credential setup](API_CONFIGURATION_GUIDE.md) and [test results](TEST_REPORT.md).
 
-## A. Code complete (verified in this repository)
-* Server-authoritative wallet ledger: integer paise, immutable entries, unique references, atomic conditional updates, a hold → capture/release model, and no client endpoint that changes a balance.
-* Payments: idempotent orders, signature verification, signed and deduplicated webhooks, server-side amount validation, operator-only bounded refunds. The full 10-scenario test matrix passes.
-* Ride state machine: guarded compare-and-set transitions, one active ride per rider and per pilot, recovery after process death.
-* Auth: OTP login (rate-limited, 5 attempts per code, single use), rotating refresh tokens with reuse detection, logout, account deletion.
-* Start-ride OTP brute-force limit: persistent counter, locks after 5 failures for 5 minutes, concurrency-safe, generic errors.
-* Production/test separation: the server refuses test adapters when `NODE_ENV=production`; the release build refuses test providers; test code is absent from the release APK/AAB (verified in the dex).
-* Room cache with a non-destructive v1→v2 migration; exported schemas; migration test.
-* Tests: backend 56/56; Android 64/64 (unit, integration, end-to-end vs the backend, ViewModel, UI states, screenshots); lint 0 errors; R8 release APK and AAB build; secret scan clean.
+## Implemented and tested
+* **Wallet and payments:** server-side ledger in integer paise, with immutable entries and fare holds. No client endpoint can set a balance; the simulated gateway can add test money only outside production. A read-only audit checks wallets and held funds.
+* **Rides:** guarded state changes, one active ride per passenger and driver, start-code lockout, and recovery after process death.
+* **Driver app:** sign-in, availability, location sharing, accept, reject, offer expiry, the full trip, messages and history. Passenger and driver stay in sync through the backend.
+* **Maps:** real MapLibre map with location picking, route and markers (debug build), behind a replaceable interface.
+* **Sessions:** rotating refresh tokens with reuse detection, Keystore-encrypted storage, and limits per phone, code and IP.
+* **Push and SOS backends:** tested against local stubs, not real providers. SOS never claims that emergency services were contacted.
+* **Demo separation:** production rejects test providers, demo settings, and databases containing simulated or demo drivers. Release files contain no test gateway, demo engine, HTTP logging, emulator address or demo map URL.
 
-## B. External integrations required
-1. Payment gateway: a server adapter in `backend/src/payments.js` (create order / verify signature / verify webhook / refund) and the gateway SDK as the client `PaymentCheckout` in `app/src/release/.../VariantModule.kt`. Credentials: `PAYMENT_KEY_ID`, `PAYMENT_KEY_SECRET`, `PAYMENT_WEBHOOK_SECRET` (server) and `PAYMENT_PUBLIC_KEY` (app).
-2. OTP/SMS provider: an adapter in `backend/src/auth.js` (`otpSenders`), selected with `AUTH_PROVIDER`.
-3. Maps: `MAPS_PROVIDER=google` + `MAPS_SERVER_KEY` (adapter written, untested against the live API) and a Maps SDK view in the app (`MAPS_API_KEY`). The in-app map is still a schematic canvas.
-4. Telephony (masked calls), emergency dispatch (SOS), push notifications (ride updates currently poll).
-5. A pilot app (the backend pilot endpoints exist).
+## Awaiting credentials
+Twilio Verify, Twilio SOS texts, Firebase push, and Google Maps, search and routing. Razorpay is left for the professor. Test each one with a real sandbox account, on real phones, before launch.
 
-## C. Deployment required
-1. Host the backend behind HTTPS with managed secrets (`JWT_SECRET`, `OTP_PEPPER`, `ADMIN_API_TOKEN`, provider secrets), a production database with backups, logging and monitoring.
-2. Edge protection: per-IP / per-account rate limiting for `/auth/*` and `/auth/refresh` (only per-phone and per-OTP limits exist in code), plus a WAF.
-3. Webhook endpoint registered with the gateway; operator tooling for refunds.
-4. Release signing keystore (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`), Play Console, and legal review of the DRAFT policy texts.
-5. Set `BACKEND_BASE_URL` (https), `PAYMENT_PROVIDER`, `PAYMENT_PUBLIC_KEY`, `MAPS_API_KEY`, `AUTH_PROVIDER` for the release build.
+## Needs external deployment or approval
+1. HTTPS hosting, managed secrets, database backups, monitoring and alerts.
+2. Release signing, Google Play accounts and review (including the driver app's location foreground service).
+3. Twilio sender registration for India, and an authorised route to 112 if SOS must reach emergency services.
+4. Driver licence, vehicle and background checks, plus transport and insurance compliance.
+5. Wallet regulation (RBI/PPI), privacy, legal, accessibility and independent security reviews.
+6. Production map tiles, with a visible credit.
 
-## Known residual risks (code)
-* OTP login: an attacker can request 5 codes per 15 min per phone with 5 guesses each (~25 guesses / 15 min against 10⁶). Acceptable with edge rate limiting (C.2); without it, add per-IP limits.
-* Ledger pagination is timestamp-only.
+## Remaining blockers
+* **Nobody is alerted to an SOS.** Operators must poll `GET /admin/sos`. Set up staffed alerting, or don't launch SOS as a safety feature.
+* There is no operator dashboard, driver payout system, masked calling, or way to suspend a driver.
+* Completing a trip doesn't check that the driver is near the destination, and reported locations can be faked.
+* SQLite, the push worker and the rate limits suit **one** server process. Running several needs a shared database, worker and limiter.
+* Push notifications use a generic icon and can arrive late or not at all. Android can also stop the driver's location service.
+* Release builds were opened only to the sign-in screen, before the final map marker fix. The final release files were built but not run, and the map has **never** been run in a release build, where code shrinking could affect it.
+* Street names did not appear on the MapLibre map in the emulator. The cause is unknown, so check on real phones. Markers no longer depend on the text and icon rendering that failed.
+* New drivers show a 0.0 rating, and driver ratings are not calculated from passenger ratings.
+* MapLibre adds native libraries, which makes the APKs much larger. Use the AAB for Google Play, so each phone downloads only what it needs.
+* Refund webhooks and background payment checks are not implemented. A permanently failed refund keeps its money reserved. That, and captures with the wrong amount or currency, need an operator.
+* The per-IP limit can affect people who share a network.
+* Review the Razorpay SDK's permissions, startup code and library versions (`checkout` 1.6.41 with `standard-core` 1.7.23) as part of the professor's integration.
+* CI (`.github/workflows/ci.yml`) is outside this upgrade's scope. It runs the backend and `:app` checks, but not the `:core` or `:driver` tests or the driver builds. Add them.

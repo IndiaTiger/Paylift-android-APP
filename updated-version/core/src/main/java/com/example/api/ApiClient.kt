@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.Authenticator
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,12 +49,47 @@ class ApiClient(
 ) {
     val moshi: Moshi = Moshi.Builder().build()
 
-    val isConfigured: Boolean = configuredBaseUrl.isNotBlank()
+    /** False when the URL is missing or malformed: calls then fail with NotConfigured instead of crashing. */
+    val isConfigured: Boolean = configuredBaseUrl.toHttpUrlOrNull()?.pathSegments?.last() == ""
     // Retrofit needs a syntactically valid URL; when unconfigured every call is short-circuited.
     private val baseUrl = if (isConfigured) configuredBaseUrl else "https://backend-not-configured.invalid/"
 
     private val _sessionExpired = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val sessionExpired: SharedFlow<Unit> = _sessionExpired.asSharedFlow()
+
+    /**
+     * Retries a GET up to twice after a dropped connection or a 502/504. Writes are never retried
+     * here: they are retried explicitly with their idempotency key. Timeouts are not retried, so
+     * the user is not kept waiting several times over.
+     */
+    private val retryReads = Interceptor { chain ->
+        val request = chain.request()
+        if (request.method != "GET") return@Interceptor chain.proceed(request)
+        var attempt = 0
+        while (true) {
+            attempt++
+            val retry = attempt <= MAX_READ_RETRIES && !chain.call().isCanceled()
+            try {
+                val response = chain.proceed(request)
+                if (!retry || response.code !in RETRYABLE_STATUS) return@Interceptor response
+                response.close()
+            } catch (e: InterruptedIOException) {
+                throw e
+            } catch (e: BackendNotConfiguredException) {
+                throw e
+            } catch (e: IOException) {
+                if (!retry || chain.call().isCanceled()) throw e
+            }
+            try {
+                Thread.sleep(RETRY_DELAY_MS * attempt)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("interrupted")
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
+    }
 
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
@@ -61,6 +97,7 @@ class ApiClient(
         .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .callTimeout(timeoutSeconds * 2, TimeUnit.SECONDS)
         .addInterceptor { chain -> if (!isConfigured) throw BackendNotConfiguredException() else chain.proceed(chain.request()) }
+        .addInterceptor(retryReads)
         .apply { extraInterceptors.forEach { addInterceptor(it) } }
         .build()
 
@@ -96,11 +133,14 @@ class ApiClient(
                 val refreshed = try {
                     runBlocking { refreshApi.refresh(RefreshBody(current.refreshToken)) }
                 } catch (e: HttpException) {
+                    // Only an explicit rejection ends the session. A rate limit or server error
+                    // during refresh is temporary and must not sign the user out.
+                    if (e.code() !in SESSION_REJECTED_STATUS) throw IOException("Token refresh unavailable (${e.code()})")
                     tokenStore.clear()
                     _sessionExpired.tryEmit(Unit)
                     return null
                 } catch (e: IOException) {
-                    return null // network failure: surface the 401 without logging the user out
+                    throw e // network failure: reported as offline/timeout, the session is kept
                 }
                 val tokens = Tokens(refreshed.accessToken, refreshed.refreshToken)
                 tokenStore.write(tokens)
@@ -164,5 +204,12 @@ class ApiClient(
             e.code() == 503 && code.endsWith("_NOT_CONFIGURED") -> AppError.NotConfigured(code.removeSuffix("_NOT_CONFIGURED"), message)
             else -> AppError.Api(e.code(), code, message)
         }
+    }
+
+    private companion object {
+        const val MAX_READ_RETRIES = 2
+        const val RETRY_DELAY_MS = 200L
+        val RETRYABLE_STATUS = setOf(502, 504)
+        val SESSION_REJECTED_STATUS = setOf(400, 401, 403)
     }
 }

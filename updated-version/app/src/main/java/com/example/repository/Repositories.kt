@@ -17,6 +17,7 @@ import com.example.data.UserProfile
 import com.example.data.WalletTransaction
 import com.example.domain.FleetCatalog
 import com.example.domain.LocationPoint
+import com.example.push.PushRegistrar
 import com.example.services.AuthService
 import com.example.services.CheckoutResult
 import com.example.services.LedgerEntry
@@ -48,7 +49,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 // -------------------------------------------------------------------------------------- Session
-class SessionRepository(private val auth: AuthService, private val cache: CacheDao) {
+class SessionRepository(private val auth: AuthService, private val cache: CacheDao, private val push: PushRegistrar? = null) {
     val isSignedIn: Boolean get() = auth.isSignedIn
     val sessionExpired: Flow<Unit> = auth.sessionExpired
 
@@ -56,14 +57,18 @@ class SessionRepository(private val auth: AuthService, private val cache: CacheD
     suspend fun verifyOtp(challenge: OtpChallenge, otp: String) = auth.verifyOtp(challenge, otp)
 
     suspend fun logout(): Outcome<Unit> {
+        push?.unregister()
         cache.clearAll()
         return auth.logout()
     }
 
-    suspend fun deleteAccount(): Outcome<Unit> = auth.deleteAccount().onSuccess { cache.clearAll() }
+    suspend fun deleteAccount(): Outcome<Unit> = auth.deleteAccount().onSuccess { push?.onSessionExpired(); cache.clearAll() }
 
     /** Clears local state after the server revoked the session. */
-    suspend fun onSessionExpired() = cache.clearAll()
+    suspend fun onSessionExpired() {
+        push?.onSessionExpired()
+        cache.clearAll()
+    }
 }
 
 // -------------------------------------------------------------------------------------- Profile + wallet
@@ -175,10 +180,12 @@ class PaymentRepository(
         }
         return when (val v = payments.verify(order, result)) {
             is Outcome.Success -> {
-                cache.deletePendingPayment(order.paymentId)
+                // A real gateway can still confirm a PENDING order later, so keep it for reconcilePending().
+                if (v.value.first != PaymentStatus.PENDING) cache.deletePendingPayment(order.paymentId)
                 profile.refreshWallet()
                 Outcome.Success(
-                    when (v.value.first) {
+                    if (v.value.first == PaymentStatus.PENDING && result is CheckoutResult.Cancelled) TopUpResult.Cancelled
+                    else when (v.value.first) {
                         PaymentStatus.SUCCESS -> TopUpResult.Credited(v.value.second)
                         PaymentStatus.CANCELLED -> TopUpResult.Cancelled
                         PaymentStatus.PENDING -> TopUpResult.PendingConfirmation
@@ -207,6 +214,9 @@ class PaymentRepository(
             if (s is Outcome.Success && s.value != PaymentStatus.PENDING) {
                 cache.deletePendingPayment(p.paymentId)
                 settledCount++
+            } else if (s is Outcome.Success && System.currentTimeMillis() - p.createdAt > MAX_PENDING_AGE_MS) {
+                // Abandoned checkout. A very late payment is still credited by the server's webhook.
+                cache.deletePendingPayment(p.paymentId)
             }
         }
         if (settledCount > 0) profile.refreshWallet()
@@ -214,6 +224,8 @@ class PaymentRepository(
     }
 
     fun newIdempotencyKey(): String = "topup-" + UUID.randomUUID()
+
+    private companion object { const val MAX_PENDING_AGE_MS = 7L * 24 * 60 * 60 * 1000 }
 }
 
 // -------------------------------------------------------------------------------------- Rides
@@ -321,6 +333,8 @@ class LocationRepository(
 ) {
     fun hasLocationPermission() = device.hasPermission()
     suspend fun search(query: String) = maps.search(query)
+    /** Where the device is now, or null. Never substitutes a pickup point or saved place. */
+    suspend fun currentFix(): Pair<Double, Double>? = (device.currentLocation() as? Outcome.Success)?.value
     suspend fun pinAt(lat: Double, lng: Double) = maps.reverseGeocode(lat, lng)
 
     /** GPS fix, reverse geocoded into a place the rider can use as pickup. */
@@ -345,4 +359,5 @@ class PilotRepository(private val pilots: PilotService) {
 
 class SafetyRepository(private val safety: SafetyService) {
     suspend fun triggerSos(lat: Double?, lng: Double?, rideId: String?): Outcome<SosResult> = safety.triggerSos(lat, lng, rideId)
+    suspend fun sosStatus(sosId: String): Outcome<SosResult> = safety.sosStatus(sosId)
 }

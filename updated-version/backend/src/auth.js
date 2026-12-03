@@ -1,12 +1,13 @@
 'use strict';
 // Phone OTP authentication, short-lived access tokens (HS256 JWT) and rotating refresh tokens.
 //
-// OTP delivery is behind an adapter. The only adapter implemented here is `dev`, which returns
-// the code in the API response so automated tests can log in; it is refused in production
-// (see config.js). A real SMS/verify provider must be plugged into `otpSenders`.
+// OTP providers:
+//   dev           : returns the code in the API response (tests/demos); refused in production.
+//   twilio-verify : Twilio creates, sends and checks the code (src/providers/twilio.js).
 const crypto = require('node:crypto');
 const { ApiError, id, sha256, hmacHex, safeEqual, requireString } = require('./util');
 const ledger = require('./ledger');
+const { twilioVerify } = require('./providers/twilio');
 
 const PHONE_RE = /^\+[1-9]\d{7,14}$/;
 const OTP_TTL_MS = 5 * 60 * 1000;
@@ -52,9 +53,10 @@ function normalizePhone(phone) {
   return p;
 }
 
-function requestOtp(db, cfg, body) {
+async function requestOtp(db, cfg, body) {
   const sender = otpSenders[cfg.authProvider];
-  if (!sender) throw new ApiError(503, 'AUTH_PROVIDER_NOT_CONFIGURED', 'OTP delivery provider is not configured');
+  const managed = cfg.authProvider === 'twilio-verify';
+  if (!sender && !managed) throw new ApiError(503, 'AUTH_PROVIDER_NOT_CONFIGURED', 'OTP delivery provider is not configured');
   const phone = normalizePhone(body.phone);
   const recent = db.prepare('SELECT COUNT(*) c FROM otp_requests WHERE phone = ? AND created_at > ?').get(phone, Date.now() - OTP_WINDOW_MS).c;
   if (recent >= OTP_MAX_REQUESTS_PER_WINDOW) throw new ApiError(429, 'OTP_RATE_LIMITED', 'Too many OTP requests, try again later');
@@ -65,9 +67,17 @@ function requestOtp(db, cfg, body) {
     phone === normalizePhone(cfg.demoLoginPhone);
   const code = isDemo ? cfg.demoLoginOtp : String(crypto.randomInt(0, 1000000)).padStart(6, '0');
   const requestId = id('otp');
+  if (managed) {
+    // Counted before sending, so parallel or failing requests cannot bypass the SMS limit.
+    db.prepare("INSERT INTO otp_requests (id, phone, code_hash, expires_at, created_at) VALUES (?, ?, '', ?, ?)")
+      .run(requestId, phone, Date.now() + OTP_TTL_MS, Date.now());
+    const sid = await twilioVerify(cfg).start(phone);
+    db.prepare('UPDATE otp_requests SET provider_ref = ? WHERE id = ?').run(sid, requestId);
+    return { requestId, expiresInSec: OTP_TTL_MS / 1000, delivery: 'sms' };
+  }
   db.prepare('INSERT INTO otp_requests (id, phone, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
     .run(requestId, phone, hmacHex(cfg.otpPepper, `${requestId}:${code}`), Date.now() + OTP_TTL_MS, Date.now());
-  return { requestId, expiresInSec: OTP_TTL_MS / 1000, ...sender(phone, code) };
+  return { requestId, expiresInSec: OTP_TTL_MS / 1000, delivery: 'simulated', ...sender(phone, code) };
 }
 
 function issueSession(db, cfg, user, familyId = id('fam')) {
@@ -79,21 +89,46 @@ function issueSession(db, cfg, user, familyId = id('fam')) {
   return { accessToken, refreshToken, tokenType: 'Bearer', expiresInSec: cfg.accessTokenTtlSec };
 }
 
-function verifyOtp(db, cfg, body) {
+async function verifyOtp(db, cfg, body) {
   const phone = normalizePhone(body.phone);
   const requestId = requireString(body.requestId, 'requestId', { max: 64 });
   const code = requireString(body.otp, 'otp', { min: 6, max: 6, pattern: /^\d{6}$/ });
-  return db.tx(() => {
+  const load = () => {
     const req = db.prepare('SELECT * FROM otp_requests WHERE id = ? AND phone = ?').get(requestId, phone);
     if (!req || req.consumed || req.expires_at < Date.now()) throw new ApiError(401, 'OTP_EXPIRED', 'OTP expired or already used');
+    return req;
+  };
+  const requireAttempts = (req) => {
     if (req.attempts >= OTP_MAX_ATTEMPTS) throw new ApiError(429, 'OTP_LOCKED', 'Too many wrong attempts');
-    if (!safeEqual(hmacHex(cfg.otpPepper, `${requestId}:${code}`), req.code_hash)) {
+  };
+  let approved = false;
+  if (load().provider_ref) {
+    // Reserve the attempt before the network call so parallel guesses cannot exceed the limit.
+    const ref = db.tx(() => {
+      const req = load();
+      requireAttempts(req);
+      db.prepare('UPDATE otp_requests SET attempts = attempts + 1 WHERE id = ?').run(requestId);
+      return req.provider_ref;
+    });
+    approved = await twilioVerify(cfg).check(ref, code);
+    if (!approved) return { error: new ApiError(401, 'OTP_INVALID', 'Incorrect OTP') };
+  }
+  return db.tx(() => {
+    const req = load();
+    if (!approved) requireAttempts(req);
+    // Managed rows have no local hash: a row whose SMS was never sent can never be verified.
+    if (!approved && !safeEqual(hmacHex(cfg.otpPepper, `${requestId}:${code}`), req.code_hash)) {
       db.prepare('UPDATE otp_requests SET attempts = attempts + 1 WHERE id = ?').run(requestId);
       return { error: new ApiError(401, 'OTP_INVALID', 'Incorrect OTP') };
     }
     db.prepare('UPDATE otp_requests SET consumed = 1 WHERE id = ?').run(requestId);
     let user = db.prepare('SELECT * FROM users WHERE phone = ? AND deleted_at IS NULL').get(phone);
     let isNewUser = false;
+    // Driver app: operators create driver accounts. Creating a rider here would also block the
+    // phone number from being onboarded later. Returned, not thrown, so the code stays used.
+    if (body.app === 'driver' && user?.role !== 'pilot') {
+      return { error: new ApiError(403, 'NOT_A_DRIVER', 'This number is not registered as a driver. Contact PayLift support.') };
+    }
     if (!user) {
       isNewUser = true;
       const now = Date.now();

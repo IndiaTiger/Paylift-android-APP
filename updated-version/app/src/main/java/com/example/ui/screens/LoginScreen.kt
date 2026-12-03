@@ -123,7 +123,7 @@ fun LoginScreen(
                     )
                     // Only a development backend (AUTH_PROVIDER=dev) returns the code; production never does.
                     otpSent.challenge.devOtp?.let {
-                        Text("Test backend code: $it", color = SoftIceBlue.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.testTag("dev_otp"))
+                        Text("Simulated OTP, no SMS was sent. Test backend code: $it", color = SoftIceBlue.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.testTag("dev_otp"))
                     }
                 }
 

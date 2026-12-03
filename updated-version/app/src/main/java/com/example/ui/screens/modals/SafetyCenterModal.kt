@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.UserProfile
+import com.example.services.SosContactStatus
 import com.example.ui.SosUiState
 import androidx.compose.ui.platform.testTag
 import com.example.domain.LocationPoint
@@ -81,8 +82,7 @@ fun SafetyCenterModal(
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val sosDispatched = sosState is SosUiState.Dispatched
-    val sosUnavailable = sosState is SosUiState.Unavailable
+    val recorded = sosState as? SosUiState.Recorded
     val dial112 = {
         try {
             context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")))
@@ -165,7 +165,8 @@ fun SafetyCenterModal(
             // Primary Emergency SOS Trigger Button
             Button(
                 onClick = {
-                    if (sosUnavailable) {
+                    // After an alert, the button always offers the one thing PayLift cannot do: call 112.
+                    if (recorded != null || sosState is SosUiState.Unavailable) {
                         dial112()
                     } else if (sosState == SosUiState.Idle) {
                         onActivateSos()
@@ -178,10 +179,10 @@ fun SafetyCenterModal(
                     .fillMaxWidth()
                     .height(58.dp)
                     .testTag("sos_button")
-                    .scale(if (!sosDispatched) pulseScale else 1.0f),
+                    .scale(pulseScale),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (sosDispatched) EmeraldSuccess else RoseEmergency
+                    containerColor = RoseEmergency
                 )
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -194,9 +195,9 @@ fun SafetyCenterModal(
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = when (sosState) {
-                            SosUiState.Idle -> "ACTIVATE EMERGENCY SOS (112)"
+                            SosUiState.Idle -> "ALERT EMERGENCY CONTACT"
                             SosUiState.Sending -> "SENDING ALERT…"
-                            SosUiState.Dispatched -> "EMERGENCY ALERT SENT ✓"
+                            is SosUiState.Recorded -> "CALL 112 NOW"
                             is SosUiState.Unavailable -> "CALL 112 NOW"
                         },
                         color = PureWhite,
@@ -206,24 +207,26 @@ fun SafetyCenterModal(
                 }
             }
 
-            if (sosDispatched) {
+            if (recorded != null) {
+                val (title, reached) = sosContactMessage(recorded.contact, recorded.phoneEnding)
+                val color = if (reached) EmeraldSuccess else RoseEmergency
                 Spacer(modifier = Modifier.height(12.dp))
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("sos_recorded"),
                     shape = RoundedCornerShape(12.dp),
-                    color = EmeraldSuccess.copy(alpha = 0.12f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.4f))
+                    color = color.copy(alpha = 0.12f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, color.copy(alpha = 0.4f))
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
-                            text = "✓ Alert accepted by the PayLift safety service",
+                            text = title,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            color = EmeraldSuccess
+                            color = color
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "If you are in danger, also call 112 directly.",
+                            text = "Emergency services have NOT been contacted. If you are in danger, call 112 now.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = 16.sp
@@ -242,7 +245,7 @@ fun SafetyCenterModal(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
-                            text = "No alert was sent automatically",
+                            text = "No alert was confirmed",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = RoseEmergency
@@ -442,5 +445,20 @@ fun SafetyCenterModal(
 
             Spacer(modifier = Modifier.height(20.dp))
         }
+    }
+}
+
+/** Plain-language status, and whether the contact was actually reached (only if delivered). */
+internal fun sosContactMessage(status: SosContactStatus, phoneEnding: String?): Pair<String, Boolean> {
+    val contact = if (phoneEnding != null) "your contact (…$phoneEnding)" else "your contact"
+    return when (status) {
+        SosContactStatus.DELIVERED -> "Text delivered to $contact" to true
+        SosContactStatus.ACCEPTED -> "Text to $contact is queued. Delivery isn't confirmed yet." to false
+        SosContactStatus.FAILED -> "The text to $contact failed. Call them yourself." to false
+        SosContactStatus.NO_CONTACT -> "Alert recorded, but you have no emergency contact. Nobody was texted." to false
+        SosContactStatus.INVALID_CONTACT -> "Alert recorded, but your contact's number is invalid. Nobody was texted." to false
+        SosContactStatus.RATE_LIMITED -> "Alert recorded, but no new text was sent: too many recent alerts." to false
+        SosContactStatus.SIMULATED -> "SIMULATED: alert recorded, but no text was sent to anyone." to false
+        SosContactStatus.UNKNOWN -> "We couldn't confirm a text to $contact. Call them yourself." to false
     }
 }

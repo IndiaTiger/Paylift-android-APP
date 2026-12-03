@@ -7,6 +7,11 @@ import com.example.auth.TokenStore
 import com.example.config.AppConfig
 import com.example.data.CacheDao
 import com.example.data.PayLiftDatabase
+import com.example.map.MapRenderer
+import com.example.map.MapRenderers
+import com.example.push.FirebasePushProvider
+import com.example.push.PrefsPushOwnerStore
+import com.example.push.PushRegistrar
 import com.example.repository.LocationRepository
 import com.example.repository.PaymentRepository
 import com.example.repository.PilotRepository
@@ -68,8 +73,12 @@ class AppContainer(
     val pilotService: PilotService,
     val notificationService: NotificationService,
     val safetyService: SafetyService,
+    /** Null when push is not available (demo build, tests). */
+    val push: PushRegistrar? = null,
+    /** Null shows the schematic map. */
+    val mapRenderer: MapRenderer? = null,
 ) {
-    val session = SessionRepository(authService, cache)
+    val session = SessionRepository(authService, cache, push)
     val profile = ProfileRepository(userService, walletService, cache)
     val payments = PaymentRepository(paymentService, paymentCheckout, cache, profile)
     val rides = RideRepository(rideService, notificationService, cache)
@@ -115,13 +124,17 @@ class AppContainer(
                 userService = RemoteUserService(client),
                 walletService = RemoteWalletService(client),
                 paymentService = RemotePaymentService(client),
-                paymentCheckout = VariantModule.paymentCheckout(client, config),
+                paymentCheckout = VariantModule.paymentCheckout(context, client, config),
                 rideService = rides,
                 mapsService = RemoteMapsService(client),
                 locationService = AndroidLocationService(context),
                 pilotService = RemotePilotService(client),
                 notificationService = PollingNotificationService(rides),
                 safetyService = RemoteSafetyService(client),
+                push = PushRegistrar(client, FirebasePushProvider.create(context, config.firebase), PrefsPushOwnerStore(context)),
+                mapRenderer = MapRenderers.select(
+                    config.mapProvider, config.mapsApiKey, config.mapStyleUrl, allowDemoStyle = config.devToolsEnabled,
+                ),
             )
         }
     }

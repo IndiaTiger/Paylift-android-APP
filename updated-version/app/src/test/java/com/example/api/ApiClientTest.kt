@@ -117,6 +117,39 @@ class ApiClientTest {
     }
 
     @Test
+    fun `a temporary refresh failure keeps the session`() = runBlocking {
+        for (status in listOf(429, 500, 503)) {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) =
+                    MockResponse().setResponseCode(if (request.path == "/auth/refresh") status else 401).setBody("{}")
+            }
+            assertEquals(AppError.Offline, (client.call { wallet() } as Outcome.Failure).error)
+            assertEquals(Tokens("access-1", "refresh-1"), tokens.read())
+        }
+    }
+
+    @Test
+    fun `reads are retried after a gateway error but writes are sent once`() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(502))
+        server.enqueue(MockResponse().setResponseCode(504))
+        server.enqueue(MockResponse().setBody(walletJson))
+        assertTrue(client.call { wallet() } is Outcome.Success)
+        assertEquals(3, server.requestCount)
+
+        server.enqueue(MockResponse().setResponseCode(502))
+        val write = client.call { createPaymentOrder("key-1", com.example.api.dto.CreateOrderBody(500)) }
+        assertTrue((write as Outcome.Failure).error.isRetryable)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun `malformed backend url is reported as not configured instead of crashing`() = runBlocking {
+        for (url in listOf("api.example.com/", "https://", "not a url")) {
+            assertTrue((ApiClient(url, tokens).call { wallet() } as Outcome.Failure).error is AppError.NotConfigured)
+        }
+    }
+
+    @Test
     fun `idempotency key header is sent for ride requests and payment orders`() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"X","message":"x"}}"""))
         client.call { createPaymentOrder("key-123", com.example.api.dto.CreateOrderBody(500)) }
